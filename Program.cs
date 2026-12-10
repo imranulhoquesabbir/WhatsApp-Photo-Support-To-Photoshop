@@ -62,6 +62,7 @@ class TrayContext : ApplicationContext
     readonly NotifyIcon icon;
     readonly System.Threading.Timer timer;
     readonly Dictionary<string, string> failed = new();
+    readonly Dictionary<string, string> ok = new(); // ager check-e thik chhilo, abar porhar dorkar nai
     int busy;
 
     public TrayContext(string folder, string id, bool firstRun)
@@ -79,14 +80,14 @@ class TrayContext : ApplicationContext
         icon = new NotifyIcon
         {
             Icon = SystemIcons.Application,
-            Text = "WhatsApp to Photoshop",
+            Text = "JPEG fix for Photoshop",
             Visible = true,
             ContextMenuStrip = menu
         };
 
         icon.ShowBalloonTip(4000, "WhatsApp to Photoshop",
             firstRun
-                ? "Ei folder-er sob webp/heic/avif chobi convert hobe. PC chalu holei eta auto cholbe."
+                ? "Ei folder o sub folder-er JPEG Photoshop-e khulbe emon kore thik hobe. PC chalu holei eta auto cholbe."
                 : "Auto convert cholche.",
             ToolTipIcon.Info);
 
@@ -107,19 +108,25 @@ class TrayContext : ApplicationContext
         if (Interlocked.Exchange(ref busy, 1) == 1) return;
         try
         {
-            foreach (var f in Directory.GetFiles(watch))
+            foreach (var f in Directory.EnumerateFiles(watch, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.System }))
             {
                 var ext = Path.GetExtension(f).ToLowerInvariant();
-                if (ext is not (".webp" or ".heic" or ".heif" or ".avif")) continue;
+                if (ext is not (".jpg" or ".jpeg")) continue;
 
                 var fi = new FileInfo(f);
                 var sig = fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
                 if (failed.TryGetValue(f, out var s) && s == sig) continue;
+                if (ok.TryGetValue(f, out var o) && o == sig) continue;
 
                 // Download ekhono cholche hote pare - kichu khon opekkha
                 if (DateTime.UtcNow - fi.LastWriteTimeUtc < TimeSpan.FromSeconds(1.5)) continue;
 
-                try { Convert(f, ext); }
+                try
+                {
+                    // Photoshop error fix: DQT/DHT/SOFn marker nai emon JPEG
+                    if (JpegNeedsFix(f)) Repair(f);
+                    else ok[f] = sig;
+                }
                 catch (IOException) { /* file ekhono use hocche, porer tick-e abar try */ }
                 catch (UnauthorizedAccessException) { }
                 catch { failed[f] = sig; }
@@ -129,48 +136,80 @@ class TrayContext : ApplicationContext
         finally { Interlocked.Exchange(ref busy, 0); }
     }
 
-    void Convert(string file, string ext)
+    // JPEG-er header-e SOFn + DQT + DHT SOS-er age ache kina dekhe.
+    // Na thakle (ba file JPEG-i na hole) true dey, mane repair dorkar.
+    static bool JpegNeedsFix(string f)
     {
-        // File lock check: onno program ekhono likhle IOException dibe
+        using var fs = File.Open(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var b = new byte[(int)Math.Min(fs.Length, 1 << 20)];
+        int n = fs.Read(b, 0, b.Length);
+        if (n < 4) return false;
+        if (b[0] != 0xFF || b[1] != 0xD8) return true; // JPEG-i na (jemon WebP .jpeg nam-e)
+
+        bool sof = false, dqt = false, dht = false;
+        int i = 2;
+        while (i + 3 < n)
+        {
+            if (b[i] != 0xFF) { i++; continue; }
+            int m = b[i + 1];
+            if (m == 0xFF) { i++; continue; }
+            if (m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }
+            if (m == 0xD9) break;
+            if (m == 0xDA) return !(sof && dqt && dht);
+            int len = (b[i + 2] << 8) | b[i + 3];
+            if (m == 0xDB) dqt = true;
+            else if (m == 0xC4) dht = true;
+            else if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) sof = true;
+            i += 2 + len;
+        }
+        return false; // header-e SOS paoa gelo na (truncated), amra ar ghatbo na
+    }
+
+    // Bhanga JPEG ke standard JPEG hishebe abar likhe (same nam, same date).
+    void Repair(string file)
+    {
         using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
 
         var created = File.GetCreationTime(file);
         var modified = File.GetLastWriteTime(file);
-        var name = Path.GetFileNameWithoutExtension(file);
-
-        string? tmp = null;
-        string dest;
+        string tmp = file + ".tmp";
+        bool png;
         try
         {
             using (var img = new MagickImage(file))
             {
                 img.AutoOrient();
-                bool png = ext == ".webp" || img.HasAlpha;
-                dest = Unique(watch, name, png ? ".png" : ".jpg");
-                tmp = dest + ".tmp";
+                png = img.HasAlpha;
                 if (!png) img.Quality = 95;
                 img.Write(tmp, png ? MagickFormat.Png : MagickFormat.Jpeg);
             }
 
-            if (!File.Exists(tmp) || new FileInfo(tmp).Length == 0) throw new Exception("convert failed");
+            if (!File.Exists(tmp) || new FileInfo(tmp).Length == 0) throw new Exception("repair failed");
+            if (!png && JpegNeedsFix(tmp)) throw new Exception("still broken");
 
-            File.Move(tmp, dest);
-            tmp = null;
+            string dest = file;
+            if (png)
+            {
+                dest = Unique(Path.GetDirectoryName(file)!, Path.GetFileNameWithoutExtension(file), ".png");
+                File.Move(tmp, dest);
+                File.Delete(file);
+            }
+            else
+            {
+                File.Move(tmp, file, true); // original replace
+            }
+            tmp = "";
 
-            // Original-er date same rakha
             try
             {
                 File.SetCreationTime(dest, created);
                 File.SetLastWriteTime(dest, modified);
             }
             catch { }
-
-            // Convert sofol hole-i original muche jabe (replace)
-            File.Delete(file);
         }
         finally
         {
-            if (tmp != null && File.Exists(tmp))
+            if (tmp != "" && File.Exists(tmp))
             {
                 try { File.Delete(tmp); } catch { }
             }
