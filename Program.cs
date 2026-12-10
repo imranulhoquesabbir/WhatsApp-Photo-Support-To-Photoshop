@@ -1,119 +1,105 @@
+using System.Security.Cryptography;
+using System.Text;
 using ImageMagick;
 using Microsoft.Win32;
 
 static class Program
 {
-    const string AppName = "WhatsAppPS";
-    static string ConfigDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppName);
-    static string ConfigFile => Path.Combine(ConfigDir, "config.txt");
+    const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
     [STAThread]
     static void Main()
     {
         ApplicationConfiguration.Initialize();
-        using var mutex = new Mutex(true, "Global_" + AppName, out bool first);
+
+        var exe = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exe)) return;
+
+        // Exe jei folder-e ache, shei folder-i watch hobe. Kono setup/question nai.
+        var folder = Path.GetDirectoryName(exe)!;
+        var id = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(folder.ToLowerInvariant())))[..8];
+
+        // Ek folder-e ekta-i instance cholbe (alada folder-e alada copy dile alada cholbe).
+        using var mutex = new Mutex(true, "WhatsAppPS_" + id, out bool first);
         if (!first) return;
 
-        string? folder = File.Exists(ConfigFile) ? File.ReadAllText(ConfigFile).Trim() : null;
-        if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
+        bool firstRun = RegisterStartup(id, exe);
+        Application.Run(new TrayContext(folder, id, firstRun));
+    }
+
+    // Windows start holei auto cholar jonno. Exe move korle porer bar run korle path auto update hoy.
+    static bool RegisterStartup(string id, string exe)
+    {
+        try
         {
-            folder = AskFolder();
-            if (folder == null) return;
+            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true);
+            if (key == null) return false;
+            var name = "WhatsAppPS_" + id;
+            var value = "\"" + exe + "\"";
+            var old = key.GetValue(name) as string;
+            if (old == value) return false;
+            key.SetValue(name, value);
+            return old == null;
         }
-        Application.Run(new TrayContext(folder, AskFolderAndRestart));
+        catch { return false; }
     }
 
-    static string? AskFolder()
+    public static void RemoveStartup(string id)
     {
-        using var f = new SetupForm();
-        if (f.ShowDialog() != DialogResult.OK) return null;
-        Directory.CreateDirectory(f.Result);
-        Directory.CreateDirectory(ConfigDir);
-        File.WriteAllText(ConfigFile, f.Result);
-        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true);
-        key?.SetValue(AppName, "\"" + Environment.ProcessPath + "\"");
-        MessageBox.Show($"Developed by Imranul Hoque Sabbir\n\nFolder ready:\n{f.Result}\n\nWhatsApp theke chobi ei folder e download korun. " +
-            "Webp/heic/avif chobi auto Photoshop-friendly hoye ei folder-ei thakbe, original auto delete hobe. PC chalu holei eta auto cholbe.",
-            AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
-        return f.Result;
-    }
-
-    static void AskFolderAndRestart()
-    {
-        if (AskFolder() != null) Application.Restart();
-    }
-}
-
-class SetupForm : Form
-{
-    readonly TextBox name = new() { Text = "WhatsApp-PS" };
-    readonly TextBox loc = new() { Text = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), ReadOnly = true };
-    public string Result = "";
-
-    public SetupForm()
-    {
-        Text = "WhatsApp to Photoshop - folder setup";
-        ClientSize = new Size(460, 170);
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        MaximizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
-
-        var credit = new Label
+        try
         {
-            Text = "Developed by Imranul Hoque Sabbir",
-            Left = 12, Top = 10, AutoSize = true,
-            Font = new Font(Font.FontFamily, 11f, FontStyle.Bold)
-        };
-        var l1 = new Label { Text = "Folder-er naam:", Left = 12, Top = 55, AutoSize = true };
-        name.SetBounds(130, 52, 310, 23);
-        var l2 = new Label { Text = "Kothay banabe:", Left = 12, Top = 92, AutoSize = true };
-        loc.SetBounds(130, 89, 230, 23);
-        var browse = new Button { Text = "Browse...", Left = 366, Top = 88, Width = 74 };
-        browse.Click += (_, _) =>
-        {
-            using var d = new FolderBrowserDialog { SelectedPath = loc.Text };
-            if (d.ShowDialog() == DialogResult.OK) loc.Text = d.SelectedPath;
-        };
-        var ok = new Button { Text = "Create", Left = 300, Top = 128, Width = 140 };
-        ok.Click += (_, _) =>
-        {
-            var n = name.Text.Trim();
-            if (n.Length == 0 || n.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-            {
-                MessageBox.Show("Folder-er naam thik nai.");
-                return;
-            }
-            Result = Path.Combine(loc.Text, n);
-            DialogResult = DialogResult.OK;
-        };
-        Controls.AddRange(new Control[] { credit, l1, name, l2, loc, browse, ok });
-        AcceptButton = ok;
+            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true);
+            key?.DeleteValue("WhatsAppPS_" + id, false);
+        }
+        catch { }
     }
 }
 
 class TrayContext : ApplicationContext
 {
     readonly string watch;
+    readonly string id;
     readonly NotifyIcon icon;
     readonly System.Threading.Timer timer;
-    readonly HashSet<string> failed = new();
+    readonly Dictionary<string, string> failed = new();
     int busy;
 
-    public TrayContext(string folder, Action change)
+    public TrayContext(string folder, string id, bool firstRun)
     {
         watch = folder;
-        Directory.CreateDirectory(watch);
+        this.id = id;
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Developed by Imranul Hoque Sabbir").Enabled = false;
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Open folder", null, (_, _) => System.Diagnostics.Process.Start("explorer.exe", watch));
-        menu.Items.Add("Change folder", null, (_, _) => change());
-        menu.Items.Add("Exit", null, (_, _) => { icon!.Visible = false; ExitThread(); });
-        icon = new NotifyIcon { Icon = SystemIcons.Application, Text = "WhatsApp to Photoshop", Visible = true, ContextMenuStrip = menu };
+        menu.Items.Add("Open folder", null, (_, _) => System.Diagnostics.Process.Start("explorer.exe", "\"" + watch + "\""));
+        menu.Items.Add("Stop auto-start & exit", null, (_, _) => { Program.RemoveStartup(this.id); Quit(); });
+        menu.Items.Add("Exit", null, (_, _) => Quit());
 
-        icon.ShowBalloonTip(4000, "WhatsApp to Photoshop", "Developed by Imranul Hoque Sabbir\nAuto convert cholche.", ToolTipIcon.Info);
+        icon = new NotifyIcon
+        {
+            Icon = SystemIcons.Application,
+            Text = "WhatsApp to Photoshop",
+            Visible = true,
+            ContextMenuStrip = menu
+        };
+
+        icon.ShowBalloonTip(4000, "WhatsApp to Photoshop",
+            firstRun
+                ? "Ei folder-er sob webp/heic/avif chobi convert hobe. PC chalu holei eta auto cholbe."
+                : "Auto convert cholche.",
+            ToolTipIcon.Info);
+
+        // Prothom scan 1 sec por (ager sob chobi), tarpor prottek 2 sec e (notun download).
         timer = new System.Threading.Timer(_ => Scan(), null, 1000, 2000);
+    }
+
+    void Quit()
+    {
+        timer.Dispose();
+        icon.Visible = false;
+        icon.Dispose();
+        ExitThread();
     }
 
     void Scan()
@@ -124,11 +110,19 @@ class TrayContext : ApplicationContext
             foreach (var f in Directory.GetFiles(watch))
             {
                 var ext = Path.GetExtension(f).ToLowerInvariant();
-                if (ext is not (".webp" or ".heic" or ".avif")) continue;
-                if (failed.Contains(f)) continue;
+                if (ext is not (".webp" or ".heic" or ".heif" or ".avif")) continue;
+
+                var fi = new FileInfo(f);
+                var sig = fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
+                if (failed.TryGetValue(f, out var s) && s == sig) continue;
+
+                // Download ekhono cholche hote pare - kichu khon opekkha
+                if (DateTime.UtcNow - fi.LastWriteTimeUtc < TimeSpan.FromSeconds(1.5)) continue;
+
                 try { Convert(f, ext); }
-                catch (IOException) { /* file still downloading, retry next tick */ }
-                catch { failed.Add(f); }
+                catch (IOException) { /* file ekhono use hocche, porer tick-e abar try */ }
+                catch (UnauthorizedAccessException) { }
+                catch { failed[f] = sig; }
             }
         }
         catch { }
@@ -137,19 +131,50 @@ class TrayContext : ApplicationContext
 
     void Convert(string file, string ext)
     {
+        // File lock check: onno program ekhono likhle IOException dibe
         using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+
+        var created = File.GetCreationTime(file);
+        var modified = File.GetLastWriteTime(file);
         var name = Path.GetFileNameWithoutExtension(file);
-        var isPng = ext == ".webp";
-        var dest = Unique(watch, name, isPng ? ".png" : ".jpg");
-        var tmp = dest + ".tmp";
-        using (var img = new MagickImage(file))
+
+        string? tmp = null;
+        string dest;
+        try
         {
-            img.AutoOrient();
-            img.Write(tmp, isPng ? MagickFormat.Png : MagickFormat.Jpeg);
+            using (var img = new MagickImage(file))
+            {
+                img.AutoOrient();
+                bool png = ext == ".webp" || img.HasAlpha;
+                dest = Unique(watch, name, png ? ".png" : ".jpg");
+                tmp = dest + ".tmp";
+                if (!png) img.Quality = 95;
+                img.Write(tmp, png ? MagickFormat.Png : MagickFormat.Jpeg);
+            }
+
+            if (!File.Exists(tmp) || new FileInfo(tmp).Length == 0) throw new Exception("convert failed");
+
+            File.Move(tmp, dest);
+            tmp = null;
+
+            // Original-er date same rakha
+            try
+            {
+                File.SetCreationTime(dest, created);
+                File.SetLastWriteTime(dest, modified);
+            }
+            catch { }
+
+            // Convert sofol hole-i original muche jabe (replace)
+            File.Delete(file);
         }
-        if (!File.Exists(tmp) || new FileInfo(tmp).Length == 0) throw new Exception("convert failed");
-        File.Move(tmp, dest);
-        File.Delete(file);
+        finally
+        {
+            if (tmp != null && File.Exists(tmp))
+            {
+                try { File.Delete(tmp); } catch { }
+            }
+        }
     }
 
     static string Unique(string dir, string name, string ext)
